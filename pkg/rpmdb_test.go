@@ -8,8 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	_ "github.com/glebarez/go-sqlite"
-
 	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 )
 

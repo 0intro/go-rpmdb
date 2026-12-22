@@ -92,11 +92,16 @@ const NDB_DBVersion = 0
 
 var ErrorInvalidNDB = xerrors.Errorf("invalid or unsupported NDB format")
 
-func Open(path string) (*RpmNDB, error) {
+func Open(path string) (_ *RpmNDB, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			file.Close()
+		}
+	}()
 
 	err = syscallFlock(int(file.Fd()), syscallLOCK_SH)
 	if err != nil {

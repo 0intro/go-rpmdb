@@ -24,11 +24,16 @@ type BerkeleyDB struct {
 	HashMetadata *HashMetadataPage
 }
 
-func Open(path string) (*BerkeleyDB, error) {
+func Open(path string) (_ *BerkeleyDB, err error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			file.Close()
+		}
+	}()
 
 	// read just a bit in to parse at least the metadata...
 	metadataBuff := make([]byte, 512)

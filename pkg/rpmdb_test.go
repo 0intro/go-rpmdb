@@ -3,6 +3,7 @@ package rpmdb
 import (
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -156,6 +157,25 @@ func TestListPackagesEndsRead(t *testing.T) {
 	_, err := (&RpmDB{db: db}).ListPackages()
 	require.Error(t, err)
 	assert.True(t, db.done, "the goroutine of Read is blocked")
+}
+
+func TestOpenClosesFile(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "Packages")
+	require.NoError(t, os.WriteFile(name, make([]byte, 512), 0o600))
+	want, err := os.Stat(name)
+	require.NoError(t, err)
+
+	_, err = Open(name)
+	require.Error(t, err)
+
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("the open files are read from /proc")
+	}
+	for _, fd := range fds {
+		got, err := os.Stat("/proc/self/fd/" + fd.Name())
+		assert.False(t, err == nil && os.SameFile(got, want), "descriptor %s is left open", fd.Name())
+	}
 }
 
 func BenchmarkRpmDB_Package(b *testing.B) {

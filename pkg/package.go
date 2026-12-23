@@ -2,6 +2,7 @@ package rpmdb
 
 import (
 	"bytes"
+	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -224,7 +225,8 @@ func getNEVRA(indexEntries []indexEntry) (*PackageInfo, error) {
 				return nil, xerrors.New("invalid tag summary")
 			}
 			// since this is an international string, getting the first null terminated string
-			pkgInfo.Summary = string(bytes.Split(ie.Data, []byte{0})[0])
+			summary, _, _ := bytes.Cut(ie.Data, []byte{0})
+			pkgInfo.Summary = string(summary)
 		case RPMTAG_INSTALLTIME:
 			if ie.Info.Type != RPM_INT32_TYPE {
 				return nil, xerrors.New("invalid tag installtime")
@@ -237,6 +239,9 @@ func getNEVRA(indexEntries []indexEntry) (*PackageInfo, error) {
 		case RPMTAG_SIGMD5:
 			// It is just string that we need to encode to hex
 			digest := ie.Data
+			if len(digest) > md5.Size {
+				return nil, xerrors.New("invalid tag sigmd5")
+			}
 			pkgInfo.SigMD5 = hex.EncodeToString(digest)
 		case RPMTAG_RSAHEADER:
 			if ie.Info.Type != RPM_BIN_TYPE {

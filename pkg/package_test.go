@@ -1,6 +1,7 @@
 package rpmdb
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -68,4 +69,25 @@ func TestPackageInfo_InstalledFileNames(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func Test_getNEVRA_long(t *testing.T) {
+	entry := func(tag int32, typ uint32, data string) []indexEntry {
+		return []indexEntry{{Info: entryInfo{Tag: tag, Type: typ}, Data: []byte(data)}}
+	}
+	pkg, err := getNEVRA(entry(RPMTAG_SIGMD5, RPM_BIN_TYPE, "0123456789abcdef"))
+	require.NoError(t, err)
+	assert.Equal(t, "30313233343536373839616263646566", pkg.SigMD5)
+	_, err = getNEVRA(entry(RPMTAG_SIGMD5, RPM_BIN_TYPE, "0123456789abcdef0"))
+	assert.EqualError(t, err, "invalid tag sigmd5")
+
+	const size = 1 << 20
+	summary := entry(RPMTAG_SUMMARY, RPM_I18NSTRING_TYPE, "text"+strings.Repeat("\x00", size))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	pkg, err = getNEVRA(summary)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Equal(t, "text", pkg.Summary)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size))
 }

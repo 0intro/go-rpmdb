@@ -1,6 +1,9 @@
 package rpmdb
 
 import (
+	"bytes"
+	"unsafe"
+
 	"github.com/knqyf263/go-rpmdb/pkg/bdb"
 	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 	"github.com/knqyf263/go-rpmdb/pkg/ndb"
@@ -62,28 +65,59 @@ func (d *RpmDB) Package(name string) (*PackageInfo, error) {
 
 func (d *RpmDB) ListPackages() ([]*PackageInfo, error) {
 	var pkgList []*PackageInfo
-
-	entries := d.db.Read()
-	// The goroutine of Read ends once its entries are received.
-	defer func() {
-		for range entries {
-		}
-	}()
-	for entry := range entries {
-		if entry.Err != nil {
-			return nil, entry.Err
-		}
-
-		indexEntries, err := headerImport(entry.Value)
-		if err != nil {
-			return nil, xerrors.Errorf("error during importing header: %w", err)
-		}
-		pkg, err := getNEVRA(indexEntries)
-		if err != nil {
-			return nil, xerrors.Errorf("invalid package info: %w", err)
+	var err error
+	d.Packages(dbi.MaxHeader)(func(pkg *PackageInfo, e error) bool {
+		if e != nil {
+			pkgList, err = nil, e
+			return false
 		}
 		pkgList = append(pkgList, pkg)
+		return true
+	})
+	return pkgList, err
+}
+
+// errStop ends a walk whose caller has what it wants.
+var errStop = xerrors.New("stop")
+
+// Packages returns an iterator over the packages of the database, up to an error,
+// which it gives with a nil package. A header of more than limit bytes is an error,
+// and so are string arrays that take more than limit bytes of memory beside their text.
+// Those of a real header take less than twice its size. ListPackages uses dbi.MaxHeader.
+func (d *RpmDB) Packages(limit int) func(yield func(*PackageInfo, error) bool) {
+	return func(yield func(*PackageInfo, error) bool) {
+		err := d.db.Walk(limit, func(header []byte) error {
+			pkg, err := newPackage(header, limit)
+			if err == nil && !yield(pkg, nil) {
+				err = errStop
+			}
+			return err
+		})
+		if err != nil && err != errStop {
+			yield(nil, err)
+		}
+	}
+}
+
+func newPackage(header []byte, limit int) (*PackageInfo, error) {
+	indexEntries, err := headerImport(header)
+	if err != nil {
+		return nil, xerrors.Errorf("error during importing header: %w", err)
 	}
 
-	return pkgList, nil
+	left := limit / int(unsafe.Sizeof("")) // strings
+	for _, ie := range indexEntries {
+		if ie.Info.Type == RPM_STRING_ARRAY_TYPE {
+			left -= bytes.Count(ie.Data, []byte{0})
+		}
+	}
+	if left < 0 {
+		return nil, xerrors.Errorf("the strings of a header take more than %d bytes beside their text", limit)
+	}
+
+	pkg, err := getNEVRA(indexEntries)
+	if err != nil {
+		return nil, xerrors.Errorf("invalid package info: %w", err)
+	}
+	return pkg, nil
 }

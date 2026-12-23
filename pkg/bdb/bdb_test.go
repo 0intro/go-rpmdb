@@ -78,6 +78,12 @@ func TestRead(t *testing.T) {
 			want:  []string{string(make([]byte, pageSize-PageHeaderSize))},
 		},
 		{
+			name:    "file cut inside a page",
+			pages:   [][]byte{values(2, 480), overflow(0, "one"), overflow(0, "")[:pageSize-1]},
+			want:    []string{"one"},
+			wantErr: "failed to read page: EOF",
+		},
+		{
 			name:    "more entries than the page holds",
 			pages:   [][]byte{page(HashPageType, 0, 244, 0)},
 			wantErr: "244 entries end past the page",
@@ -143,4 +149,21 @@ func TestRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWalk_limit(t *testing.T) {
+	var got []int
+	add := func(header []byte) error {
+		got = append(got, len(header))
+		return nil
+	}
+	db := open(t, values(2, 480), overflow(3, ""), overflow(0, "end"))
+	const size = pageSize - PageHeaderSize + 3
+	require.NoError(t, db.Walk(size, add))
+	assert.EqualError(t, db.Walk(size-1, add), "header of more than 488 bytes")
+
+	// The next page, past the file, stays unread.
+	db = open(t, values(2, 480), overflow(9, ""))
+	assert.EqualError(t, db.Walk(100, add), "header of more than 100 bytes")
+	assert.Equal(t, []int{size}, got)
 }

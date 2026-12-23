@@ -5,11 +5,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 )
 
 const (
@@ -25,7 +28,8 @@ type blob struct {
 }
 
 // file writes an NDB file of the given number of blocks, with one page of slots,
-// the first ones as given, and the blobs.
+// the first ones as given, and the blobs. The SlotMagic of a slot holds the bits
+// to flip in its magic.
 func file(t *testing.T, blocks int64, slots []ndbSlotEntry, blobs []blob) string {
 	name := filepath.Join(t.TempDir(), "Packages.db")
 	f, err := os.Create(name)
@@ -36,7 +40,7 @@ func file(t *testing.T, blocks int64, slots []ndbSlotEntry, blobs []blob) string
 	all := make([]ndbSlotEntry, NDB_SlotEntriesPerPage-2)
 	copy(all, slots)
 	for i := range all {
-		all[i].SlotMagic = slotMagic
+		all[i].SlotMagic ^= slotMagic
 	}
 	write(all)
 	for _, b := range blobs {
@@ -71,6 +75,27 @@ func TestRead(t *testing.T) {
 			want:   []string{two, one},
 		},
 		{
+			name:   "blob past 4 GiB",
+			blocks: 1<<28 + 264,
+			slots:  []ndbSlotEntry{{PkgIndex: 1, BlkOffset: 1<<28 + 256, BlkCount: 8}},
+			blobs:  []blob{{1<<28 + 256, head(1, 100), one}},
+			want:   []string{one},
+		},
+		{
+			name:    "bad slot magic",
+			blocks:  264,
+			slots:   []ndbSlotEntry{{SlotMagic: 1, PkgIndex: 1, BlkOffset: 256, BlkCount: 8}},
+			blobs:   []blob{{256, head(1, 100), one}},
+			wantErr: "bad slot Magic: 746f6c52",
+		},
+		{
+			name:    "blob of no block",
+			blocks:  264,
+			slots:   []ndbSlotEntry{{PkgIndex: 1, BlkOffset: 256}},
+			blobs:   []blob{{256, head(1, 100), one}},
+			wantErr: "failed to read the NDB blob for pkg 1: EOF",
+		},
+		{
 			name:    "bad blob magic",
 			blocks:  273,
 			slots:   []ndbSlotEntry{{PkgIndex: 1, BlkOffset: 256, BlkCount: 8}, {PkgIndex: 2, BlkOffset: 264, BlkCount: 9}},
@@ -102,8 +127,8 @@ func TestRead(t *testing.T) {
 			name:    "blob longer than rpm reads",
 			blocks:  1 << 25,
 			slots:   []ndbSlotEntry{{PkgIndex: 1, BlkOffset: 256, BlkCount: 1<<24 + 2}},
-			blobs:   []blob{{256, head(1, maxBlobLen+1), one}},
-			wantErr: "unexpected length of the NDB blob for pkg 1: 268435457 in 16777218 blocks",
+			blobs:   []blob{{256, head(1, dbi.MaxHeader+1), one}},
+			wantErr: "header of more than 268435456 bytes for pkg 1",
 		},
 		{
 			name:    "blob past the file",
@@ -122,6 +147,9 @@ func TestRead(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.blocks > 1<<28 && runtime.GOOS == "windows" {
+				t.Skip("NTFS writes the 4 GiB before the blob")
+			}
 			db, err := Open(file(t, tt.blocks, tt.slots, tt.blobs))
 			require.NoError(t, err)
 			defer db.Close()
@@ -141,4 +169,22 @@ func TestRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWalk_limit(t *testing.T) {
+	name := file(t, 264, []ndbSlotEntry{{PkgIndex: 1, BlkOffset: 256, BlkCount: 8}},
+		[]blob{{256, ndbBlobHeader{BlobMagic: blobMagic, PkgIndex: 1, BlobLen: 100}, strings.Repeat("1", 100)}})
+	db, err := Open(name)
+	require.NoError(t, err)
+	defer db.Close()
+
+	var got []int
+	add := func(header []byte) error {
+		got = append(got, len(header))
+		return nil
+	}
+	require.NoError(t, db.Walk(100, add))
+	assert.EqualError(t, db.Walk(99, add), "header of more than 99 bytes for pkg 1")
+	assert.EqualError(t, db.Walk(-1, add), "header of more than -1 bytes for pkg 1")
+	assert.Equal(t, []int{100}, got)
 }

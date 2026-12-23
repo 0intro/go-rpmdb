@@ -28,7 +28,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"unsafe"
 
 	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 	"golang.org/x/xerrors"
@@ -146,9 +145,6 @@ func (db *RpmNDB) Close() error {
 const (
 	blockSize    = 16
 	blobTailSize = 12
-
-	// maxBlobLen is the longest header that rpm reads.
-	maxBlobLen = 256 << 20
 )
 
 // blobBlocks returns the number of blocks that a blob of n bytes takes, with
@@ -185,83 +181,53 @@ func (db *RpmNDB) checkBlocks() error {
 }
 
 func (db *RpmNDB) Read() <-chan dbi.Entry {
-	entries := make(chan dbi.Entry)
+	return dbi.Read(db)
+}
 
-	go func() {
-		defer close(entries)
+func (db *RpmNDB) Walk(limit int, f func(header []byte) error) error {
+	if err := db.checkBlocks(); err != nil {
+		return err
+	}
 
-		const NDB_BlobHeaderSize = int64(unsafe.Sizeof(ndbBlobHeader{}))
+	for _, slot := range db.slots {
+		const NDB_SlotMagic = 'S' | 'l'<<8 | 'o'<<16 | 't'<<24
+		if slot.SlotMagic != NDB_SlotMagic {
+			fmt.Println("bad slot magic", slot.SlotMagic)
+			return xerrors.Errorf("bad slot Magic: %x", slot.SlotMagic)
+		}
+		// Empty slot?
+		if slot.PkgIndex == 0 {
+			continue
+		}
+		blob := io.NewSectionReader(db.file, int64(slot.BlkOffset)*blockSize, int64(slot.BlkCount)*blockSize)
 
-		if err := db.checkBlocks(); err != nil {
-			entries <- dbi.Entry{
-				Err: err,
-			}
-			return
+		// Read Blob Header
+		blobHeaderBuff := ndbBlobHeader{}
+		if err := binary.Read(blob, binary.LittleEndian, &blobHeaderBuff); err != nil {
+			return xerrors.Errorf("failed to read the NDB blob for pkg %d: %w", slot.PkgIndex, err)
+		}
+		const NDB_BlobMagic = 'B' | 'l'<<8 | 'b'<<16 | 'S'<<24
+		if blobHeaderBuff.BlobMagic != NDB_BlobMagic {
+			return xerrors.Errorf("unexpected NDB blob Magic for pkg %d: %x", slot.PkgIndex, blobHeaderBuff.BlobMagic)
+		}
+		if blobHeaderBuff.PkgIndex != slot.PkgIndex {
+			return xerrors.Errorf("failed to find NDB blob for pkg %d", slot.PkgIndex)
+		}
+		if blobBlocks(blobHeaderBuff.BlobLen) != uint64(slot.BlkCount) {
+			return xerrors.Errorf("unexpected length of the NDB blob for pkg %d: %d in %d blocks", slot.PkgIndex, blobHeaderBuff.BlobLen, slot.BlkCount)
+		}
+		if int64(blobHeaderBuff.BlobLen) > int64(limit) {
+			return xerrors.Errorf("header of more than %d bytes for pkg %d", limit, slot.PkgIndex)
 		}
 
-		for _, slot := range db.slots {
-			const NDB_SlotMagic = 'S' | 'l'<<8 | 'o'<<16 | 't'<<24
-			if slot.SlotMagic != NDB_SlotMagic {
-				fmt.Println("bad slot magic", slot.SlotMagic)
-				entries <- dbi.Entry{
-					Err: xerrors.Errorf("bad slot Magic: %x", slot.SlotMagic),
-				}
-				return
-			}
-			// Empty slot?
-			if slot.PkgIndex == 0 {
-				continue
-			}
-			// Seek to Blob
-			_, err := db.file.Seek(int64(slot.BlkOffset)*NDB_BlobHeaderSize, io.SeekStart)
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
-			}
-
-			// Read Blob Header
-			blobHeaderBuff := ndbBlobHeader{}
-			err = binary.Read(db.file, binary.LittleEndian, &blobHeaderBuff)
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
-			}
-			const NDB_BlobMagic = 'B' | 'l'<<8 | 'b'<<16 | 'S'<<24
-			if blobHeaderBuff.BlobMagic != NDB_BlobMagic {
-				entries <- dbi.Entry{
-					Err: xerrors.Errorf("unexpected NDB blob Magic for pkg %d: %x", slot.PkgIndex, blobHeaderBuff.BlobMagic),
-				}
-				return
-			}
-			if blobHeaderBuff.PkgIndex != slot.PkgIndex {
-				entries <- dbi.Entry{
-					Err: xerrors.Errorf("failed to find NDB blob for pkg %d", slot.PkgIndex),
-				}
-				return
-			}
-			if blobBlocks(blobHeaderBuff.BlobLen) != uint64(slot.BlkCount) || blobHeaderBuff.BlobLen > maxBlobLen {
-				entries <- dbi.Entry{
-					Err: xerrors.Errorf("unexpected length of the NDB blob for pkg %d: %d in %d blocks", slot.PkgIndex, blobHeaderBuff.BlobLen, slot.BlkCount),
-				}
-				return
-			}
-
-			// Read Blob Content
-			BlobEntry := make([]byte, blobHeaderBuff.BlobLen)
-			_, err = io.ReadFull(db.file, BlobEntry)
-			entries <- dbi.Entry{
-				Value: BlobEntry,
-				Err:   err,
-			}
-			if err != nil {
-				return
-			}
+		// Read Blob Content
+		BlobEntry := make([]byte, blobHeaderBuff.BlobLen)
+		if _, err := io.ReadFull(blob, BlobEntry); err != nil {
+			return xerrors.Errorf("failed to read the NDB blob for pkg %d: %w", slot.PkgIndex, err)
 		}
-	}()
-
-	return entries
+		if err := f(BlobEntry); err != nil {
+			return err
+		}
+	}
+	return nil
 }

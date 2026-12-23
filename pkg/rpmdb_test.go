@@ -1,10 +1,13 @@
 package rpmdb
 
 import (
+	"bytes"
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,32 +134,166 @@ func TestPackageList(t *testing.T) {
 	}
 }
 
-// malformedDB is a database of n malformed headers, whose Read sets done once
-// it has sent them.
-type malformedDB struct {
-	n    int
-	done bool
+// headersDB is a database of the given headers, whose walk ends with err.
+type headersDB struct {
+	headers []string
+	err     error
+	limit   int
 }
 
-func (db *malformedDB) Read() <-chan dbi.Entry {
-	entries := make(chan dbi.Entry)
-	go func() {
-		defer close(entries)
-		for i := 0; i < db.n; i++ {
-			entries <- dbi.Entry{}
+func (db *headersDB) Read() <-chan dbi.Entry { return dbi.Read(db) }
+
+func (db *headersDB) Walk(limit int, f func(header []byte) error) error {
+	db.limit = limit
+	for _, h := range db.headers {
+		if err := f([]byte(h)); err != nil {
+			return err
 		}
-		db.done = true
-	}()
-	return entries
+	}
+	return db.err
 }
 
-func (db *malformedDB) Close() error { return nil }
+func (db *headersDB) Close() error { return nil }
 
-func TestListPackagesEndsRead(t *testing.T) {
-	db := &malformedDB{n: 3}
-	_, err := (&RpmDB{db: db}).ListPackages()
-	require.Error(t, err)
-	assert.True(t, db.done, "the goroutine of Read is blocked")
+func TestRead(t *testing.T) {
+	db := &headersDB{headers: []string{"a", "b"}, err: os.ErrClosed}
+	var got []dbi.Entry
+	for e := range db.Read() {
+		got = append(got, e)
+	}
+	assert.Equal(t, []dbi.Entry{{Value: []byte("a")}, {Value: []byte("b")}, {Err: os.ErrClosed}}, got)
+	assert.Equal(t, dbi.MaxHeader, db.limit)
+}
+
+func TestPackages(t *testing.T) {
+	named := func(typ, count uint32) string {
+		return string(header(1, 2, []entryInfo{{Tag: RPMTAG_NAME, Type: typ, Count: count}}, "a\x00"))
+	}
+	a, bin := named(RPM_STRING_TYPE, 1), named(RPM_BIN_TYPE, 2)
+	tests := []struct {
+		name    string
+		db      headersDB
+		most    int // packages that the caller takes
+		want    int
+		wantErr string
+	}{
+		{name: "all", db: headersDB{headers: []string{a, a, a}}, most: 4, want: 3},
+		{name: "one", db: headersDB{headers: []string{a, a, a}}, most: 1, want: 1},
+		{name: "malformed header", db: headersDB{headers: []string{a, "", a}}, most: 4, want: 1, wantErr: "error during importing header"},
+		{name: "name of another type", db: headersDB{headers: []string{a, bin, a}}, most: 4, want: 1, wantErr: "invalid package info: invalid tag name"},
+		{name: "error of the database", db: headersDB{headers: []string{a}, err: os.ErrClosed}, most: 4, want: 1, wantErr: "file already closed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got int
+			var err error
+			done := false
+			(&RpmDB{db: &tt.db}).Packages(1000)(func(pkg *PackageInfo, e error) bool {
+				require.False(t, done, "a package follows the last")
+				if e != nil {
+					assert.Nil(t, pkg)
+					err, done = e, true
+					return true
+				}
+				assert.Equal(t, "a", pkg.Name)
+				got++
+				done = got == tt.most
+				return !done
+			})
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, 1000, tt.db.limit)
+
+			pkgs, listErr := (&RpmDB{db: &tt.db}).ListPackages()
+			assert.Equal(t, dbi.MaxHeader, tt.db.limit)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.ErrorContains(t, listErr, tt.wantErr)
+				assert.Empty(t, pkgs)
+			} else {
+				assert.NoError(t, err)
+				assert.NoError(t, listErr)
+				assert.Len(t, pkgs, len(tt.db.headers))
+			}
+		})
+	}
+}
+
+// TestPackages_strings reads headers of two arrays of empty strings.
+func TestPackages_strings(t *testing.T) {
+	const limit = 1000
+	// names returns a header of n strings, in two arrays, and of a digest of the
+	// given size. The first array declares fewer strings than it has.
+	names := func(n, digest int32) string {
+		return string(header(3, n+digest, []entryInfo{
+			{Tag: RPMTAG_DIRNAMES, Type: RPM_STRING_ARRAY_TYPE, Count: 1},
+			{Tag: RPMTAG_PROVIDENAME, Type: RPM_STRING_ARRAY_TYPE, Offset: 10, Count: uint32(n - 10)},
+			{Tag: RPMTAG_SIGMD5, Type: RPM_BIN_TYPE, Offset: n, Count: uint32(digest)},
+		}, strings.Repeat("\x00", int(n+digest))))
+	}
+	most := int32(limit / unsafe.Sizeof(""))
+	// A digest of 17 bytes is an error too, found once the strings are read.
+	db := &RpmDB{db: &headersDB{headers: []string{names(most, 16), names(most+1, 17)}}}
+	var errs []error
+	db.Packages(limit)(func(_ *PackageInfo, err error) bool {
+		errs = append(errs, err)
+		return true
+	})
+	require.Len(t, errs, 2)
+	assert.NoError(t, errs[0])
+	assert.EqualError(t, errs[1], "the strings of a header take more than 1000 bytes beside their text")
+}
+
+// TestPackages_walks lists the packages of a database again within a walk over
+// them, then on two goroutines at once, keeps the headers of a walk, and stops
+// another with an error.
+func TestPackages_walks(t *testing.T) {
+	for _, name := range []string{"centos5-plain/Packages", "sle15-bci/Packages.db", "cbl-mariner-2.0/rpmdb.sqlite"} {
+		t.Run(name, func(t *testing.T) {
+			db, err := Open("testdata/" + name)
+			require.NoError(t, err)
+			defer db.Close()
+			want, err := db.ListPackages()
+			require.NoError(t, err)
+			list := func() []*PackageInfo {
+				pkgs, err := db.ListPackages()
+				assert.NoError(t, err)
+				return pkgs
+			}
+
+			var got []*PackageInfo
+			db.Packages(dbi.MaxHeader)(func(pkg *PackageInfo, err error) bool {
+				require.NoError(t, err)
+				if got = append(got, pkg); len(got) == 2 {
+					assert.True(t, assert.ObjectsAreEqual(want, list()), "the list within a walk differs")
+				}
+				return true
+			})
+			assert.True(t, assert.ObjectsAreEqual(want, got), "the packages differ from the list")
+
+			lists := make(chan []*PackageInfo)
+			for range 2 {
+				go func() { lists <- list() }()
+			}
+			for range 2 {
+				assert.True(t, assert.ObjectsAreEqual(want, <-lists), "a list beside another differs")
+			}
+
+			var headers, copies [][]byte
+			require.NoError(t, db.db.Walk(dbi.MaxHeader, func(header []byte) error {
+				headers, copies = append(headers, header), append(copies, bytes.Clone(header))
+				return nil
+			}))
+			assert.True(t, assert.ObjectsAreEqual(copies, headers), "the walk changes a header after its call")
+
+			calls := 0
+			err = db.db.Walk(dbi.MaxHeader, func([]byte) error {
+				calls++
+				return os.ErrClosed
+			})
+			assert.Equal(t, os.ErrClosed, err)
+			assert.Equal(t, 1, calls)
+		})
+	}
 }
 
 func TestOpenClosesFile(t *testing.T) {

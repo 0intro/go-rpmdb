@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -372,7 +373,12 @@ func TestRead_pages(t *testing.T) {
 		{
 			name:    "row of 16 EiB",
 			pages:   [][]byte{leaf(1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)},
-			wantErr: "row of 18446744073709551615 bytes",
+			wantErr: "row of more than 268435520 bytes",
+		},
+		{
+			name:    "row longer than the headers that rpm reads",
+			pages:   [][]byte{leaf(1, 0x81, 0x80, 0x80, 0x80, 65)},
+			wantErr: "row of more than 268435520 bytes",
 		},
 		{
 			name:    "row header past its row",
@@ -465,4 +471,31 @@ func TestOpen(t *testing.T) {
 			assert.EqualError(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestWalk_limit(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "rpmdb.sqlite")
+	query(t, name, table, "INSERT INTO Packages(blob) VALUES (zeroblob(1060))", "SELECT blob FROM Packages")
+	db, err := Open(name)
+	require.NoError(t, err)
+	defer db.Close()
+
+	var got []int
+	add := func(header []byte) error {
+		got = append(got, len(header))
+		return nil
+	}
+	// The row takes 4 bytes beside the header.
+	require.NoError(t, db.Walk(1060, add))
+	assert.EqualError(t, db.Walk(1059, add), "header of more than 1059 bytes")
+	assert.EqualError(t, db.Walk(1000, add), "header of more than 1000 bytes")
+	assert.EqualError(t, db.Walk(999, add), "row of more than 1063 bytes")
+	assert.EqualError(t, db.Walk(-1, add), "failed to read the schema: row of more than 64 bytes")
+	assert.Equal(t, []int{1060}, got)
+
+	// A row of 8 EiB, one byte more than an int64 counts.
+	db, err = Open(file(t, leaf(1, 0xc0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0)))
+	require.NoError(t, err)
+	defer db.Close()
+	assert.ErrorContains(t, db.Walk(math.MaxInt, add), "row of more than")
 }

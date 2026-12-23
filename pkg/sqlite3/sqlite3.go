@@ -34,6 +34,7 @@ const (
 
 	maxDepth   = 20 // of a table, as in SQLite
 	maxColumns = 5  // read from a row, as many as sqlite_schema has
+	rowExtra   = 64 // more bytes than a row of Packages takes beside its blob
 )
 
 func Open(path string) (*SQLite3, error) {
@@ -79,35 +80,36 @@ func (db *SQLite3) Close() error {
 }
 
 func (db *SQLite3) Read() <-chan dbi.Entry {
-	entries := make(chan dbi.Entry)
+	return dbi.Read(db)
+}
 
-	go func() {
-		defer close(entries)
-
-		r := reader{SQLite3: db, seen: make(map[uint32]bool)}
-		root, err := r.packages()
-		if err == nil {
-			err = r.table(root, 0, func(row [][]byte) error {
-				// hnum, blob
-				if len(row) < 2 {
-					return xerrors.New("a row of Packages has no blob")
-				}
-				entries <- dbi.Entry{Value: row[1]}
-				return nil
-			})
+func (db *SQLite3) Walk(limit int, f func(header []byte) error) error {
+	r := reader{
+		SQLite3: db,
+		limit:   min(uint64(max(limit, 0))+rowExtra, math.MaxInt),
+		seen:    make(map[uint32]bool),
+	}
+	root, err := r.packages()
+	if err != nil {
+		return err
+	}
+	return r.table(root, 0, func(row [][]byte) error {
+		// hnum, blob
+		if len(row) < 2 {
+			return xerrors.New("a row of Packages has no blob")
 		}
-		if err != nil {
-			entries <- dbi.Entry{Err: err}
+		if len(row[1]) > limit {
+			return xerrors.Errorf("header of more than %d bytes", limit)
 		}
-	}()
-
-	return entries
+		return f(row[1])
+	})
 }
 
 // reader reads each page of a database once.
 type reader struct {
 	*SQLite3
-	seen map[uint32]bool // pages read
+	limit uint64          // bytes of a row
+	seen  map[uint32]bool // pages read
 }
 
 // packages returns the root page of the table Packages.
@@ -208,8 +210,8 @@ func (r *reader) page(no uint32) ([]byte, error) {
 func (r *reader) row(cell []byte) ([][]byte, int, error) {
 	size, rest := varint(cell)
 	_, rest = varint(rest) // rowid
-	if size > math.MaxInt32 {
-		return nil, 0, xerrors.Errorf("row of %d bytes", size)
+	if size > r.limit {
+		return nil, 0, xerrors.Errorf("row of more than %d bytes", r.limit)
 	}
 	data, local, err := r.payload(rest, int(size))
 	if err != nil {

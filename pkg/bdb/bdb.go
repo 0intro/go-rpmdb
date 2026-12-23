@@ -67,93 +67,61 @@ func (db *BerkeleyDB) Close() error {
 }
 
 func (db *BerkeleyDB) Read() <-chan dbi.Entry {
-	entries := make(chan dbi.Entry)
+	return dbi.Read(db)
+}
 
-	go func() {
-		defer close(entries)
+func (db *BerkeleyDB) Walk(limit int, f func(header []byte) error) error {
+	// A page holds the data of a single value, so the values fit in the file.
+	used := make(map[uint32]bool)
 
-		// A page holds the data of a single value, so the values fit in the file.
-		used := make(map[uint32]bool)
+	for pageNum := uint32(0); pageNum <= db.HashMetadata.LastPageNo; pageNum++ {
+		pageData, err := readPage(db.file, pageNum, db.HashMetadata.PageSize)
+		if err != nil {
+			return err
+		}
 
-		for pageNum := uint32(0); pageNum <= db.HashMetadata.LastPageNo; pageNum++ {
-			pageData, err := slice(db.file, int(db.HashMetadata.PageSize))
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
-			}
+		hashPageHeader, err := ParseHashPage(pageData, db.HashMetadata.Swapped)
+		if err != nil {
+			return err
+		}
 
-			// keep track of the start of the next page for the next iteration...
-			endOfPageOffset, err := db.file.Seek(0, io.SeekCurrent)
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
-			}
+		if hashPageHeader.PageType != HashUnsortedPageType && // for RHEL/CentOS 5
+			hashPageHeader.PageType != HashPageType {
+			// skip over pages that do not have hash values
+			continue
+		}
 
-			hashPageHeader, err := ParseHashPage(pageData, db.HashMetadata.Swapped)
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
-			}
+		hashPageIndexes, err := HashPageValueIndexes(pageData, hashPageHeader.NumEntries, db.HashMetadata.Swapped)
+		if err != nil {
+			return err
+		}
 
-			if hashPageHeader.PageType != HashUnsortedPageType && // for RHEL/CentOS 5
-				hashPageHeader.PageType != HashPageType {
-				// skip over pages that do not have hash values
+		for _, hashPageIndex := range hashPageIndexes {
+			// the first byte is the page type, so we can peek at it first before parsing further...
+			valuePageType := pageData[hashPageIndex]
+
+			// Only Overflow pages contain package data, skip anything else.
+			if valuePageType != HashOffIndexPageType {
 				continue
 			}
 
-			hashPageIndexes, err := HashPageValueIndexes(pageData, hashPageHeader.NumEntries, db.HashMetadata.Swapped)
+			// Traverse the page to concatenate the data that may span multiple pages.
+			valueContent, err := hashPageValueContent(
+				db.file,
+				pageData,
+				hashPageIndex,
+				db.HashMetadata.PageSize,
+				db.HashMetadata.Swapped,
+				used,
+				limit,
+			)
 			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
+				return err
 			}
-
-			for _, hashPageIndex := range hashPageIndexes {
-				// the first byte is the page type, so we can peek at it first before parsing further...
-				valuePageType := pageData[hashPageIndex]
-
-				// Only Overflow pages contain package data, skip anything else.
-				if valuePageType != HashOffIndexPageType {
-					continue
-				}
-
-				// Traverse the page to concatenate the data that may span multiple pages.
-				valueContent, err := hashPageValueContent(
-					db.file,
-					pageData,
-					hashPageIndex,
-					db.HashMetadata.PageSize,
-					db.HashMetadata.Swapped,
-					used,
-				)
-
-				entries <- dbi.Entry{
-					Value: valueContent,
-					Err:   err,
-				}
-
-				if err != nil {
-					return
-				}
-			}
-
-			// go back to the start of the next page for reading...
-			_, err = db.file.Seek(endOfPageOffset, io.SeekStart)
-			if err != nil {
-				entries <- dbi.Entry{
-					Err: err,
-				}
-				return
+			if err := f(valueContent); err != nil {
+				return err
 			}
 		}
-	}()
-
-	return entries
+	}
+	return nil
 }

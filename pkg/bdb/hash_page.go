@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 	"golang.org/x/xerrors"
 )
 
@@ -32,12 +33,12 @@ func ParseHashPage(data []byte, swapped bool) (*HashPage, error) {
 }
 
 func HashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pageSize uint32, swapped bool) ([]byte, error) {
-	return hashPageValueContent(db, pageData, hashPageIndex, pageSize, swapped, make(map[uint32]bool))
+	return hashPageValueContent(db, pageData, hashPageIndex, pageSize, swapped, make(map[uint32]bool), dbi.MaxHeader)
 }
 
-// hashPageValueContent is HashPageValueContent for a value whose overflow pages
-// are not in used. It adds them.
-func hashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pageSize uint32, swapped bool, used map[uint32]bool) ([]byte, error) {
+// hashPageValueContent is HashPageValueContent for a value of limit bytes at most,
+// whose overflow pages are not in used. It adds them.
+func hashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pageSize uint32, swapped bool, used map[uint32]bool, limit int) ([]byte, error) {
 	// the first byte is the page type, so we can peek at it first before parsing further...
 	valuePageType := pageData[hashPageIndex]
 
@@ -63,14 +64,8 @@ func hashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pa
 			return nil, xerrors.Errorf("overflow page=%d is used twice", currentPageNo)
 		}
 		used[currentPageNo] = true
-		pageStart := int64(pageSize) * int64(currentPageNo)
 
-		_, err := db.Seek(pageStart, io.SeekStart)
-		if err != nil {
-			return nil, xerrors.Errorf("failed to seek to HashPageValueContent (page=%d): %w", currentPageNo, err)
-		}
-
-		currentPageBuff, err := slice(db, int(pageSize))
+		currentPageBuff, err := readPage(db, currentPageNo, pageSize)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to read page=%d: %w", currentPageNo, err)
 		}
@@ -95,6 +90,9 @@ func hashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pa
 			hashValueBytes = currentPageBuff[PageHeaderSize:]
 		}
 
+		if len(hashValue)+len(hashValueBytes) > limit {
+			return nil, xerrors.Errorf("header of more than %d bytes", limit)
+		}
 		hashValue = append(hashValue, hashValueBytes...)
 
 		currentPageNo = currentPage.NextPageNo
@@ -133,14 +131,11 @@ func HashPageValueIndexes(data []byte, entries uint16, swapped bool) ([]uint16, 
 	return hashIndexValues, nil
 }
 
-func slice(reader io.Reader, n int) ([]byte, error) {
-	newBuff := make([]byte, n)
-	numRead, err := reader.Read(newBuff)
-	if err != nil {
+// readPage returns the page no of a file whose pages take size bytes each.
+func readPage(file io.ReaderAt, no, size uint32) ([]byte, error) {
+	page := make([]byte, size)
+	if _, err := file.ReadAt(page, int64(no)*int64(size)); err != nil {
 		return nil, xerrors.Errorf("failed to read page: %w", err)
 	}
-	if numRead != n {
-		return nil, xerrors.Errorf("short page size: %d!=%d", n, numRead)
-	}
-	return newBuff, nil
+	return page, nil
 }
